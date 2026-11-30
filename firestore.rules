@@ -1,0 +1,241 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: rooms
+    // Document ID: {roomCode} (4-6 character uppercase/alphanumeric room code)
+    // Fields:
+    //   - code: string (required, 4..6 chars, must equal roomCode, immutable)
+    //   - hostUid: string (required, 1..128 chars, must equal request.auth.uid on create, immutable)
+    //   - status: string (required, 'lobby' | 'playing' | 'revealed', must be 'lobby' on create)
+    //   - impostorCount: int (required, >= 1 && <= 14)
+    //   - mode: string (required, 'categories' | 'free')
+    //   - selectedCategories: list (required, max 50 items)
+    //   - usedFactIds: list (required, max 500 items)
+    //   - roundNumber: int (required, >= 0 && <= 10000)
+    //   - createdAt: number (required, > 0, immutable)
+    //   - updatedAt: number (required, >= createdAt)
+    //
+    // Subcollection: rooms/{roomCode}/players
+    // Document ID: {uid} (Firebase Auth UID)
+    // Fields:
+    //   - uid: string (required, 1..128 chars, must equal document {uid})
+    //   - name: string (required, 1..24 chars)
+    //   - isHost: bool (required, must match whether uid == parent room hostUid)
+    //   - joinedAt: number (required, > 0)
+    //
+    // Subcollection: rooms/{roomCode}/secrets
+    // Document ID: {uid} (Firebase Auth UID)
+    // Fields:
+    //   - isImpostor: bool (required)
+    //   - factText: string | null (required, if string: 1..1000 chars)
+    //   - factCategory: string | null (required, if string: 1..100 chars)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    function roomPath(roomCode) {
+      return /databases/$(database)/documents/rooms/$(roomCode);
+    }
+
+    function roomExists(roomCode) {
+      return exists(roomPath(roomCode));
+    }
+
+    function getRoom(roomCode) {
+      return get(roomPath(roomCode));
+    }
+
+    function roomExistsAfter(roomCode) {
+      return existsAfter(roomPath(roomCode));
+    }
+
+    function getRoomAfter(roomCode) {
+      return getAfter(roomPath(roomCode));
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidRoom(data, roomCode) {
+      let allowedFields = [
+        'code',
+        'hostUid',
+        'status',
+        'impostorCount',
+        'mode',
+        'selectedCategories',
+        'usedFactIds',
+        'roundNumber',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.code is string &&
+             data.code.size() >= 4 &&
+             data.code.size() <= 6 &&
+             data.code == roomCode &&
+             data.hostUid is string &&
+             data.hostUid.size() >= 1 &&
+             data.hostUid.size() <= 128 &&
+             data.status in ['lobby', 'playing', 'revealed'] &&
+             data.impostorCount is int &&
+             data.impostorCount >= 1 &&
+             data.impostorCount <= 14 &&
+             data.mode in ['categories', 'free'] &&
+             isValidList(data.selectedCategories, 50) &&
+             isValidList(data.usedFactIds, 500) &&
+             data.roundNumber is int &&
+             data.roundNumber >= 0 &&
+             data.roundNumber <= 10000 &&
+             data.createdAt is number &&
+             data.createdAt > 0 &&
+             data.updatedAt is number &&
+             data.updatedAt >= data.createdAt;
+    }
+
+    function isValidRoomStatusTransition(prevStatus, nextStatus) {
+      return prevStatus == nextStatus ||
+             (prevStatus == 'lobby' && nextStatus == 'playing') ||
+             (prevStatus == 'playing' && nextStatus in ['revealed', 'lobby']) ||
+             (prevStatus == 'revealed' && nextStatus in ['playing', 'lobby']);
+    }
+
+    function isValidPlayer(data, playerUid) {
+      let allowedFields = ['uid', 'name', 'isHost', 'joinedAt'];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.uid is string &&
+             data.uid.size() >= 1 &&
+             data.uid.size() <= 128 &&
+             data.uid == playerUid &&
+             data.name is string &&
+             data.name.size() >= 1 &&
+             data.name.size() <= 24 &&
+             data.isHost is bool &&
+             data.joinedAt is number &&
+             data.joinedAt > 0;
+    }
+
+    function isValidSecret(data) {
+      let allowedFields = ['isImpostor', 'factText', 'factCategory'];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.isImpostor is bool &&
+             (data.factText == null ||
+              (data.factText is string && data.factText.size() >= 1 && data.factText.size() <= 1000)) &&
+             (data.factCategory == null ||
+              (data.factCategory is string && data.factCategory.size() >= 1 && data.factCategory.size() <= 100));
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /rooms/{roomCode} {
+      // Authenticated users can look up a specific room by code; listing all rooms is blocked
+      allow get: if isAuthenticated();
+      allow list: if false;
+
+      // Any authenticated user can create a room as host in 'lobby' status
+      allow create: if isAuthenticated() &&
+                       isValidRoom(request.resource.data, roomCode) &&
+                       request.resource.data.hostUid == request.auth.uid &&
+                       request.resource.data.status == 'lobby';
+
+      // Only the room host can update or delete the room
+      allow update: if isAuthenticated() &&
+                       resource.data.hostUid == request.auth.uid &&
+                       isValidRoom(request.resource.data, roomCode) &&
+                       areImmutableFieldsUnchanged(['code', 'hostUid', 'createdAt']) &&
+                       isValidRoomStatusTransition(resource.data.status, request.resource.data.status);
+
+      allow delete: if isAuthenticated() &&
+                       resource.data.hostUid == request.auth.uid;
+
+      // Players subcollection
+      match /players/{uid} {
+        // Authenticated users can read players in a room
+        allow read: if isAuthenticated();
+
+        // Users can join a room in 'lobby' status with their own UID;
+        // isHost must match the parent room's hostUid
+        allow create: if isOwner(uid) &&
+                         roomExistsAfter(roomCode) &&
+                         getRoomAfter(roomCode).data.status == 'lobby' &&
+                         isValidPlayer(request.resource.data, uid) &&
+                         request.resource.data.isHost == (getRoomAfter(roomCode).data.hostUid == request.auth.uid);
+
+        // Player updates are not permitted
+        allow update: if false;
+
+        // A player can remove themselves, or the room host can remove any player
+        allow delete: if isAuthenticated() &&
+                         (isOwner(uid) ||
+                          (roomExists(roomCode) && getRoom(roomCode).data.hostUid == request.auth.uid));
+      }
+
+      // Secrets subcollection (impostor status & round fact)
+      match /secrets/{uid} {
+        // A player can read their own secret; everyone authenticated can read all secrets once revealed
+        allow read: if isAuthenticated() &&
+                       (isOwner(uid) ||
+                        (roomExists(roomCode) && getRoom(roomCode).data.status == 'revealed'));
+
+        // Only the room host can create, update, or delete secret documents
+        allow create: if isAuthenticated() &&
+                         roomExistsAfter(roomCode) &&
+                         getRoomAfter(roomCode).data.hostUid == request.auth.uid &&
+                         isValidSecret(request.resource.data);
+
+        allow update: if isAuthenticated() &&
+                         roomExists(roomCode) &&
+                         getRoom(roomCode).data.hostUid == request.auth.uid &&
+                         isValidSecret(request.resource.data);
+
+        allow delete: if isAuthenticated() &&
+                         roomExists(roomCode) &&
+                         getRoom(roomCode).data.hostUid == request.auth.uid;
+      }
+    }
+
+    // Default deny for all other paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
